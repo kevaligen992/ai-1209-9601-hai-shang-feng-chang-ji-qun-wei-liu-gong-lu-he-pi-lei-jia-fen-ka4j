@@ -1,0 +1,3 @@
+# Pure Python 3.11 standard library runtime; zero third-party packages required.
+# Standard library modules used: argparse, dataclasses, decimal, hashlib,
+# http.server, json, math, os, pathlib, sqlite3, tempfile, time, tracemalloc, unittest.

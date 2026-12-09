@@ -1,0 +1,15 @@
+{
+  "farm_id": "NORTH-ARRAY-04",
+  "calib_version": "cal-v1.0.0",
+  "micro_batch_size": 4,
+  "max_shard_slots": 64,
+  "sentinel_power_kw": -9999.0,
+  "min_variance_floor": 1e-9,
+  "learning_rate": 0.025,
+  "grad_clip_norm": 4.0,
+  "yaw_decay": 0.001,
+  "gust_z_threshold": 3.5,
+  "gust_min_weight": 0.15,
+  "softmax_temp": 1.25,
+  "parity_abs_tol": 1e-11
+}

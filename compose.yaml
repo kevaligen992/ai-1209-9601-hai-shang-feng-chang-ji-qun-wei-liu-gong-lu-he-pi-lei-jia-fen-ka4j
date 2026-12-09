@@ -1,0 +1,17 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18360:8000"
+    environment:
+      PYTHONPATH: /app/src
+      WAKE_REDUCE_DB_PATH: /data/farm_ckpt.sqlite
+      WAKE_REDUCE_CONFIG_PATH: /app/config/defaults.json
+    volumes:
+      - wake_ckpt_data:/data
+    restart: unless-stopped
+
+volumes:
+  wake_ckpt_data:
