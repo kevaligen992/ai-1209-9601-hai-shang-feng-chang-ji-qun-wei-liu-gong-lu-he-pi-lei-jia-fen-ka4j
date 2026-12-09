@@ -255,6 +255,14 @@ class FarmCkptWalStore:
             self._conn.execute("ROLLBACK;")
             raise
 
+    def get_commit_log_row_id(self, farm_id: str, idempotency_key: str) -> int | None:
+        """Return the rowid of a committed shard log entry, or None when absent."""
+        row = self._conn.execute(
+            "SELECT rowid AS rid FROM shard_commit_log WHERE farm_id = ? AND idempotency_key = ?",
+            (farm_id, idempotency_key),
+        ).fetchone()
+        return int(row["rid"]) if row is not None else None
+
     def retract_shard(self, farm_id: str, idempotency_key: str, expected_lock_rev: int) -> RetractionReceipt:
         """Reverse a previously committed shard delta from the persisted checkpoint."""
         self._conn.execute("BEGIN IMMEDIATE;")

@@ -11,5 +11,6 @@
   "gust_z_threshold": 3.5,
   "gust_min_weight": 0.15,
   "softmax_temp": 1.25,
-  "parity_abs_tol": 1e-11
+  "parity_abs_tol": 1e-11,
+  "rally_budget_limit": 3.0
 }

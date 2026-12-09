@@ -17,6 +17,8 @@ PYTHONPATH=src pytest -q
 PYTHONPATH=src python3 -m offshore_wake_reduce.cli demo
 PYTHONPATH=src python3 -m offshore_wake_reduce.cli bench --items 400
 PYTHONPATH=src python3 -m offshore_wake_reduce.cli fault-replay
+PYTHONPATH=src python3 -m offshore_wake_reduce.cli rally-replay
+PYTHONPATH=src python3 -m offshore_wake_reduce.cli rally-bench --items 400
 
 # 3. Start local stdlib HTTP API server
 PYTHONPATH=src python3 -m offshore_wake_reduce.cli serve --host 0.0.0.0 --port 8000
@@ -30,6 +32,7 @@ PYTHONPATH=src python3 -m offshore_wake_reduce.cli serve --host 0.0.0.0 --port 8
 - **Yaw Gradient Accumulation (`yaw_accum_step`)**: Micro-batch yaw-misalignment gradient accumulation with norm clipping, weight decay, and exact shard equivalence.
 - **Gust Drift Guard (`gust_drift_guard`)**: Cross-batch gust anomaly attenuation, max-shifted confidence weighting, and stale calibration version fencing.
 - **Farm Checkpoint WAL (`farm_ckpt_wal`)**: SQLite WAL ledger (`PRAGMA journal_mode=WAL`) with `BEGIN IMMEDIATE` optimistic lock revisioning, idempotency deduplication, late-shard retraction, and version rollback isolation.
+- **Tide Rally Gate (`tide_rally_gate`)**: Durable out-of-order shard assembly with SHA-256 payload-hash deduplication, per-lane/dependency batch-barrier adjudication, and whole-batch settlement that is numerically identical to a one-shot full-batch submission. Partial rounds never post weights; restarted retries add no ledger rows; complete independent batches settle while blocked rounds wait. At 400 telemetry slots the rally path stays within 3x the whole-batch elapsed time and peak memory.
 - **Power Parity Probe (`power_parity_probe`)**: Single-item vs. micro-batch vs. full-batch vs. shuffled vs. padded equivalence verification and `tracemalloc` linear-memory probe.
 
 ## HTTP API Endpoints
@@ -39,6 +42,27 @@ PYTHONPATH=src python3 -m offshore_wake_reduce.cli serve --host 0.0.0.0 --port 8
 - `POST /api/v1/shards/reduce` — Run masked reduction, drift guard, and optimistic WAL commit.
 - `POST /api/v1/calibration/rollback` — Roll back active calibration version and isolate stale accumulators.
 - `POST /api/v1/parity/probe` — Execute multi-topology batch parity and padding-isolation check.
+- `POST /api/v1/rally/shards` — Durably accept one shard into a reporting round and sweep batch barriers.
+- `POST /api/v1/rally/sweep` — Re-adjudicate all rounds, settling complete unblocked batches.
+- `GET /api/v1/rally/batches[?batch_id=...]` — List durable assembly/settlement state (or one round).
+
+### Rally shard payload
+
+```json
+{
+  "batch_id": "round-2026-12-09-01",
+  "expected_shard_count": 4,
+  "expected_shard_ids": ["s0", "s1", "s2", "s3"],
+  "round_seq": 0,
+  "settle_lane": "NORTH-ARRAY-04",
+  "depends_on_batch_ids": [],
+  "shard_id": "s2",
+  "idempotency_key": "round-01:s2",
+  "samples": [ { "turbine_id": "WTG-01", "timestamp_ms": 1700000001000, "...": "..." } ]
+}
+```
+
+The response marks the shard `RECEIVED`/`DUPLICATE` and returns the barrier sweep; a round only appears with a `lock_rev` once it is fully assembled and settled as one whole batch.
 
 ## Optional Docker Compose Deployment
 

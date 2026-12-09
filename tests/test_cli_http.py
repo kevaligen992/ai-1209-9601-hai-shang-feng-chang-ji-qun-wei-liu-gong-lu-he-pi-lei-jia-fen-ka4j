@@ -168,3 +168,130 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertTrue(out["idempotent_replay_deduplicated"])
         self.assertTrue(out["optimistic_lock_conflict_caught"])
         self.assertEqual(out["rolled_back_version"], "cal-v1.0.0")
+
+
+class TestRallyHttpApi(unittest.TestCase):
+    @staticmethod
+    def _payload(sid: str, slot: int) -> dict[str, object]:
+        return {
+            "turbine_id": f"WTG-{slot:02d}",
+            "shard_id": sid,
+            "slot_index": slot,
+            "timestamp_ms": 1_700_000_000_000 + slot * 1000,
+            "wind_speed_mps": 9.0 + slot,
+            "active_power_kw": 1800.0 + slot * 50.0,
+            "turbulence_intensity": 0.1,
+            "yaw_error_deg": 1.0,
+        }
+
+    def test_rally_routes_listed(self) -> None:
+        coord = FarmCoordinator(":memory:")
+        try:
+            router = WakeApiRouter(coord)
+            _, routes = router.dispatch("GET", "/routes")
+            paths = {r["path"] for r in routes["routes"]}
+            self.assertIn("/api/v1/rally/shards", paths)
+            self.assertIn("/api/v1/rally/sweep", paths)
+            self.assertIn("/api/v1/rally/batches", paths)
+        finally:
+            coord.close()
+
+    def test_rally_shard_held_then_settled_and_retry_deduped(self) -> None:
+        coord = FarmCoordinator(":memory:")
+        try:
+            router = WakeApiRouter(coord)
+            manifest_fields = {
+                "batch_id": "http-round",
+                "expected_shard_count": 2,
+                "settle_lane": "lane-x",
+            }
+            code, out = router.dispatch(
+                "POST",
+                "/api/v1/rally/shards",
+                {**manifest_fields, "shard_id": "s2", "idempotency_key": "rk2",
+                 "samples": [self._payload("s2", 1)]},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(out["intake"]["intake_status"], "RECEIVED")
+            self.assertFalse(out["intake"]["batch_complete"])
+
+            # Retry the same shard: duplicate, no settlement yet.
+            code, dup = router.dispatch(
+                "POST",
+                "/api/v1/rally/shards",
+                {**manifest_fields, "shard_id": "s2", "idempotency_key": "rk2",
+                 "samples": [self._payload("s2", 1)]},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(dup["intake"]["intake_status"], "DUPLICATE")
+
+            # Missing shard arrives -> settlement.
+            code, final = router.dispatch(
+                "POST",
+                "/api/v1/rally/shards",
+                {**manifest_fields, "shard_id": "s1", "idempotency_key": "rk1",
+                 "samples": [self._payload("s1", 0)]},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(final["settlement"]["status"], "SETTLED")
+            self.assertIsNotNone(final["settlement"]["lock_rev"])
+
+            code, sweep = router.dispatch("POST", "/api/v1/rally/sweep", {})
+            self.assertEqual(code, 200)
+            receipts = {item["batch_id"]: item for item in sweep["sweep"]}
+            self.assertIsNotNone(receipts["http-round"]["lock_rev"])
+
+            code, status = router.dispatch(
+                "GET", "/api/v1/rally/batches?batch_id=http-round"
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(status["settlement"]["status"], "SETTLED")
+
+            code, listing = router.dispatch("GET", "/api/v1/rally/batches")
+            self.assertEqual(code, 200)
+            self.assertTrue(any(b["manifest"]["batch_id"] == "http-round" for b in listing["batches"]))
+        finally:
+            coord.close()
+
+    def test_rally_sweep_endpoint_and_bad_requests(self) -> None:
+        coord = FarmCoordinator(":memory:")
+        try:
+            router = WakeApiRouter(coord)
+            code, out = router.dispatch("POST", "/api/v1/rally/sweep", {})
+            self.assertEqual(code, 200)
+            self.assertEqual(out["sweep"], [])
+
+            code, err = router.dispatch(
+                "POST",
+                "/api/v1/rally/shards",
+                {"batch_id": "x", "expected_shard_count": 1, "shard_id": "s",
+                 "idempotency_key": "k", "samples": []},
+            )
+            self.assertEqual(code, 400)
+            self.assertEqual(err["error"], "invalid_request")
+
+            code, err = router.dispatch(
+                "GET", "/api/v1/rally/batches?batch_id=missing"
+            )
+            self.assertEqual(code, 404)
+            self.assertEqual(err["error"], "batch_not_found")
+        finally:
+            coord.close()
+
+    def test_cli_rally_commands(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["rally-replay"])
+        self.assertEqual(rc, 0)
+        replay = json.loads(buf.getvalue())
+        self.assertTrue(replay["settled_exactly_once"])
+        self.assertEqual(replay["max_vs_whole_batch_weight_diff"], 0.0)
+
+        buf_bench = io.StringIO()
+        with contextlib.redirect_stdout(buf_bench):
+            rc_bench = cli_main(["rally-bench", "--items", "400"])
+        self.assertEqual(rc_bench, 0)
+        bench = json.loads(buf_bench.getvalue())
+        self.assertTrue(bench["within_budget"])
+        self.assertLessEqual(bench["elapsed_ratio"], 3.0)
+        self.assertLessEqual(bench["peak_memory_ratio"], 3.0)

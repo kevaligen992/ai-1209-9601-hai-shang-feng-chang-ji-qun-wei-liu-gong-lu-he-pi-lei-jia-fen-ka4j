@@ -12,8 +12,14 @@ from offshore_wake_reduce.coordinator import FarmCoordinator, build_synthetic_sc
 from offshore_wake_reduce.farm_ckpt_wal.contracts import (
     CheckpointWalError,
     OptimisticLockConflictError,
+    StaleCalibrationCommitError,
 )
 from offshore_wake_reduce.nacelle_intake.contracts import ScadaSlotSample
+from offshore_wake_reduce.tide_rally_gate import (
+    ShardManifest,
+    ShardManifestConflictError,
+    TideRallyError,
+)
 
 
 REGISTERED_ROUTES: Tuple[Dict[str, str], ...] = (
@@ -22,6 +28,9 @@ REGISTERED_ROUTES: Tuple[Dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/shards/reduce", "summary": "Run masked reduction and WAL commit"},
     {"method": "POST", "path": "/api/v1/calibration/rollback", "summary": "Roll back calibration rule version"},
     {"method": "POST", "path": "/api/v1/parity/probe", "summary": "Run multi-topology parity probe"},
+    {"method": "POST", "path": "/api/v1/rally/shards", "summary": "Durably accept one shard into a batch barrier and sweep settlements"},
+    {"method": "POST", "path": "/api/v1/rally/sweep", "summary": "Re-adjudicate batch barriers and settle releasable rounds"},
+    {"method": "GET", "path": "/api/v1/rally/batches", "summary": "List durable batch assembly and settlement state"},
 )
 
 
@@ -68,6 +77,15 @@ class WakeApiRouter:
 
         if verb == "POST" and path == "/api/v1/parity/probe":
             return self._handle_parity(body)
+
+        if verb == "POST" and path == "/api/v1/rally/shards":
+            return self._handle_rally_shard(body)
+
+        if verb == "POST" and path == "/api/v1/rally/sweep":
+            return self._handle_rally_sweep(body)
+
+        if verb == "GET" and path == "/api/v1/rally/batches":
+            return self._handle_rally_batches(raw_path)
 
         return 404, {"error": "not_found", "method": verb, "path": path}
 
@@ -134,6 +152,85 @@ class WakeApiRouter:
             return 200, asdict(report)
         except (KeyError, TypeError, ValueError, AssertionError) as exc:
             return 400, {"error": "bad_request", "detail": str(exc)}
+
+    def _manifest_from_body(self, body: Dict[str, Any]) -> ShardManifest:
+        batch_id = str(body.get("batch_id", "")).strip()
+        if not batch_id:
+            raise TideRallyError("batch_id is required")
+        raw_expected = body.get("expected_shard_ids")
+        expected_ids: Tuple[str, ...] = ()
+        if isinstance(raw_expected, list) and raw_expected:
+            expected_ids = tuple(str(item) for item in raw_expected)
+        if expected_ids:
+            expected_count = len(expected_ids)
+        else:
+            expected_count = int(body.get("expected_shard_count", 0))
+        raw_deps = body.get("depends_on_batch_ids", ())
+        deps = tuple(str(item) for item in raw_deps) if isinstance(raw_deps, list) else ()
+        cutoff = body.get("cutoff_ts_ms")
+        return ShardManifest(
+            batch_id=batch_id,
+            farm_id=self.coordinator.farm_id,
+            expected_shard_count=expected_count,
+            round_seq=int(body.get("round_seq", 0)),
+            settle_lane=str(body.get("settle_lane", "")),
+            expected_shard_ids=expected_ids,
+            depends_on_batch_ids=deps,
+            cutoff_ts_ms=int(cutoff) if cutoff is not None else None,
+        )
+
+    def _handle_rally_shard(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        try:
+            manifest = self._manifest_from_body(body)
+            shard_id = str(body.get("shard_id", "")).strip()
+            if not shard_id:
+                return 400, {"error": "invalid_request", "detail": "shard_id is required"}
+            idem_key = str(body.get("idempotency_key", "")).strip()
+            if not idem_key:
+                return 400, {"error": "invalid_request", "detail": "idempotency_key is required"}
+            raw_samples = body.get("samples")
+            if not isinstance(raw_samples, list) or not raw_samples:
+                return 400, {"error": "invalid_request", "detail": "samples must be a non-empty list"}
+            default_cal = self.coordinator.intake.policy.calib_version
+            samples = [_sample_from_dict(item, default_cal) for item in raw_samples]
+            result = self.coordinator.submit_rally_shard(
+                manifest=manifest, shard_id=shard_id,
+                idempotency_key=idem_key, samples=samples,
+            )
+            return 200, result
+        except ShardManifestConflictError as exc:
+            return 409, {"error": "shard_manifest_conflict", "detail": str(exc)}
+        except StaleCalibrationCommitError as exc:
+            return 409, {"error": "stale_calibration_fenced", "detail": str(exc)}
+        except (TideRallyError, KeyError, TypeError, ValueError) as exc:
+            return 400, {"error": "bad_request", "detail": str(exc)}
+
+    def _handle_rally_sweep(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        try:
+            receipts = self.coordinator.settle_rally_batches()
+            return 200, {"farm_id": self.coordinator.farm_id, "sweep": [asdict(item) for item in receipts]}
+        except StaleCalibrationCommitError as exc:
+            return 409, {"error": "stale_calibration_fenced", "detail": str(exc)}
+        except OptimisticLockConflictError as exc:
+            return 409, {"error": "optimistic_lock_conflict", "detail": str(exc)}
+        except (CheckpointWalError, TideRallyError) as exc:
+            return 400, {"error": "bad_request", "detail": str(exc)}
+
+    def _handle_rally_batches(self, raw_path: str) -> Tuple[int, Dict[str, Any]]:
+        from urllib.parse import parse_qs
+
+        query = parse_qs(urlparse(raw_path).query)
+        batch_ids = query.get("batch_id")
+        if batch_ids:
+            try:
+                return 200, self.coordinator.rally_status(batch_ids[0])
+            except TideRallyError as exc:
+                return 404, {"error": "batch_not_found", "detail": str(exc)}
+        states = self.coordinator.gate.list_states(self.coordinator.farm_id)
+        return 200, {
+            "farm_id": self.coordinator.farm_id,
+            "batches": [asdict(state) for state in states],
+        }
 
 
 def make_handler(router: WakeApiRouter) -> type[BaseHTTPRequestHandler]:

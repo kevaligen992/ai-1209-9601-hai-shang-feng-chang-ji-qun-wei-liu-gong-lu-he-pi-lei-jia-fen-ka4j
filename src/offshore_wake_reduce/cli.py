@@ -38,6 +38,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("fault-replay", help="Replay lock conflict, idempotency, retraction, and rollback")
 
+    rally_p = sub.add_parser("rally-replay", help="Replay out-of-order shard assembly, restart retries, and batch adjudication")
+    rally_p.add_argument("--shards", type=int, default=4, help="Shards per reporting round")
+    rally_p.add_argument("--items-per-shard", type=int, default=6, help="Telemetry slots per shard")
+
+    budget_p = sub.add_parser("rally-bench", help="Measure shard-rally vs whole-batch time and peak memory (3x budget)")
+    budget_p.add_argument("--items", type=int, default=400, help="Total telemetry slots")
+    budget_p.add_argument("--shards", type=int, default=8, help="Shard count for the rally round")
+
     serve_p = sub.add_parser("serve", help="Start the ThreadingHTTPServer API")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host")
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -95,6 +103,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 and result["optimistic_lock_conflict_caught"]
                 and result["rolled_back_version"] == "cal-v1.0.0"
             ) else 1
+
+        if args.command == "rally-replay":
+            result = coord.run_rally_replay(shard_count=args.shards, items_per_shard=args.items_per_shard)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0 if all(
+                (
+                    result["held_out_of_ledger_until_complete"],
+                    result["retry_deduplicated"],
+                    result["retry_created_no_new_shard_row"],
+                    result["settled_exactly_once"],
+                    result["max_vs_whole_batch_weight_diff"] <= 1e-11,
+                    result["independent_batch_settled"],
+                    result["blocked_batch_held"],
+                )
+            ) else 1
+
+        if args.command == "rally-bench":
+            if args.items <= 0 or args.shards <= 0:
+                print(json.dumps({"error": "items and shards must be positive"}))
+                return 2
+            result = coord.run_rally_budget_bench(items=args.items, shard_count=args.shards)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0 if result["within_budget"] else 1
 
         if args.command == "serve":
             server, _, cleanup = create_server(host=args.host, port=args.port, coordinator=coord)
